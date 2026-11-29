@@ -103,7 +103,7 @@ class K8sInformerManager {
     if (!cluster) throw new Error("No cluster configured")
 
     const opts: any = {}
-    this.kc.applyToHTTPSOptions(opts)
+    await this.kc.applyToHTTPSOptions(opts)
 
     const url = new URL(cluster.server + path)
     const requestOpts: https.RequestOptions = {
@@ -262,27 +262,25 @@ class K8sInformerManager {
   ): () => void {
     const watchKey = namespace ? `${kind}:${namespace}` : kind
 
-    if (!this.watchers.has(watchKey)) {
-      this.watchers.set(watchKey, {
+    let watcher = this.watchers.get(watchKey)
+    if (!watcher) {
+      watcher = {
         watch: new Watch(this.kc),
         callbacks: new Set(),
         path: "",
         resourceVersion: undefined,
         resourceCache: new Map()
-      })
+      }
+      this.watchers.set(watchKey, watcher)
 
-      this.startWatcher(kind, namespace).catch((err) => {
+      const startingWatcher = watcher
+      this.startWatcher(kind, startingWatcher, namespace).catch((err) => {
+        if (this.watchers.get(watchKey) !== startingWatcher) return
         console.error(`[K8s] Failed to start watcher for ${watchKey}:`, err)
-        this.watchers.delete(watchKey)
-        callback({
-          type: "ERROR",
-          error: `Failed to start watcher: ${err.message}`
-        })
+        this.notifyError(watchKey, `Failed to start watcher: ${err.message}`)
+        this.stopWatcher(watchKey)
       })
     }
-
-    const watcher = this.watchers.get(watchKey)
-    if (!watcher) throw new Error(`Failed to create watcher for ${watchKey}`)
 
     watcher.callbacks.add(callback)
 
@@ -299,7 +297,7 @@ class K8sInformerManager {
     // Return unsubscribe function
     return () => {
       const w = this.watchers.get(watchKey)
-      if (w) {
+      if (w && w === watcher) {
         w.callbacks.delete(callback)
         if (w.callbacks.size === 0) {
           this.stopWatcher(watchKey)
@@ -308,9 +306,14 @@ class K8sInformerManager {
     }
   }
 
-  private async startWatcher(kind: string, namespace?: string): Promise<void> {
+  private async startWatcher(
+    kind: string,
+    watcher: WatcherState,
+    namespace?: string
+  ): Promise<void> {
     const watchKey = namespace ? `${kind}:${namespace}` : kind
     const path = await this.getWatchPath(kind, namespace)
+    if (this.watchers.get(watchKey) !== watcher) return
 
     if (!path) {
       console.warn(
@@ -324,31 +327,23 @@ class K8sInformerManager {
       return
     }
 
-    const watch = new Watch(this.kc)
     const abortController = new AbortController()
-    const existingWatcher = this.watchers.get(watchKey)
-
-    this.watchers.set(watchKey, {
-      watch,
-      callbacks: existingWatcher?.callbacks || new Set(),
-      path,
-      resourceVersion: undefined,
-      resourceCache: new Map()
-    })
+    watcher.path = path
     this.watchAbortControllers.set(watchKey, abortController)
 
-    await this.fetchInitialList(watchKey, path)
-    this.runWatch(watchKey, watch, path, abortController.signal)
+    await this.fetchInitialList(watchKey, path, watcher)
+    if (this.watchers.get(watchKey) !== watcher) return
+    this.runWatch(watchKey, watcher.watch, path, abortController.signal)
   }
 
   private async fetchInitialList(
     watchKey: string,
-    path: string
+    path: string,
+    watcher: WatcherState
   ): Promise<void> {
     try {
       const data = await this.makeRequest(path)
-      const watcher = this.watchers.get(watchKey)
-      if (!watcher) return
+      if (this.watchers.get(watchKey) !== watcher) return
 
       if (data.metadata?.resourceVersion) {
         watcher.resourceVersion = data.metadata.resourceVersion
@@ -480,7 +475,9 @@ class K8sInformerManager {
         .watch(
           path,
           queryOptions,
-          (type, apiObj) => this.handleWatchEvent(watchKey, type, apiObj),
+          (type, apiObj) => {
+            if (!signal.aborted) this.handleWatchEvent(watchKey, type, apiObj)
+          },
           (error) => finish(error)
         )
         .then((controller) => {

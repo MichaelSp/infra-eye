@@ -1,10 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest"
+import { EventEmitter } from "node:events"
+import https from "node:https"
 
 // Mock the Watch class before importing the module
 vi.mock("@kubernetes/client-node", () => {
-  const mockWatch = vi.fn().mockImplementation(() => ({
-    watch: vi.fn()
-  }))
+  class MockWatch {
+    watch = vi.fn()
+  }
 
   class MockKubeConfig {
     applyToHTTPSOptions = vi.fn()
@@ -22,7 +24,7 @@ vi.mock("@kubernetes/client-node", () => {
   }
 
   return {
-    Watch: mockWatch,
+    Watch: MockWatch,
     KubeConfig: MockKubeConfig,
     ApisApi: vi.fn()
   }
@@ -37,6 +39,21 @@ type WatchStub = {
     onEvent: (type: string, apiObject: unknown) => void,
     onDone: (error?: unknown) => void
   ) => Promise<{ abort: () => void }>
+}
+
+// These tests exercise private lifecycle boundaries on the singleton.
+type TestManager = {
+  kc: { applyToHTTPSOptions: (options: https.RequestOptions) => Promise<void> }
+  makeRequest: (path: string) => Promise<unknown>
+  getWatchPath: (kind: string, namespace?: string) => Promise<string | null>
+  fetchInitialList: (...args: unknown[]) => Promise<void>
+  runWatch: (...args: unknown[]) => Promise<void>
+  watchers: Map<string, {
+    callbacks: Set<(event: unknown) => void>
+    resourceCache: Map<string, unknown>
+  }>
+  subscribe: (kind: string, callback: (event: unknown) => void) => () => void
+  cleanup: () => void
 }
 
 describe("K8sInformerManager ETIMEDOUT handling", () => {
@@ -219,7 +236,7 @@ describe("watch lifecycle", () => {
         }
       >
       makeRequest: (path: string) => Promise<unknown>
-      fetchInitialList: (watchKey: string, path: string) => Promise<void>
+      fetchInitialList: (watchKey: string, path: string, watcher: unknown) => Promise<void>
     }
     const callback = vi.fn()
     const resource = {
@@ -234,15 +251,118 @@ describe("watch lifecycle", () => {
       resourceCache: new Map(),
       watch: { watch: vi.fn() }
     })
-    manager.makeRequest = vi.fn().mockResolvedValue({
+    const makeRequest = vi.spyOn(manager, "makeRequest").mockResolvedValue({
       metadata: { resourceVersion: "123" },
       items: [resource]
     })
 
-    await manager.fetchInitialList("example", "/apis/example.io/v1/examples")
+    await manager.fetchInitialList("example", "/apis/example.io/v1/examples", manager.watchers.get("example"))
 
     expect(callback).toHaveBeenCalledWith({ type: "ADDED", resource })
     expect(manager.watchers.get("example")?.resourceCache.get("example-uid")).toEqual(resource)
+    makeRequest.mockRestore()
+  })
+
+  it("waits for asynchronous Kubernetes credentials before making a request", async () => {
+    const manager = getInformerManager() as unknown as TestManager
+    const { promise: credentials, resolve: finishCredentials } = Promise.withResolvers<void>()
+    const apply = vi.spyOn(manager.kc, "applyToHTTPSOptions").mockImplementation(async (options) => {
+      await credentials
+      options.headers = { Authorization: "Bearer token" }
+    })
+    // The mock implements only the request overload used by makeRequest.
+    const mockRequest = (_options: https.RequestOptions, callback: (response: EventEmitter & { statusCode: number }) => void) => {
+      const response = new EventEmitter() as EventEmitter & { statusCode: number }
+      response.statusCode = 200
+      const req = new EventEmitter() as EventEmitter & { end: () => void }
+      req.end = () => {
+        callback(response)
+        response.emit("data", "{}")
+        response.emit("end")
+      }
+      return req
+    }
+    const request = vi.spyOn(https, "request").mockImplementation(mockRequest as unknown as typeof https.request)
+    try {
+      const pending = manager.makeRequest("/apis")
+      expect(request).not.toHaveBeenCalled()
+      finishCredentials()
+      await pending
+      expect(request).toHaveBeenCalledWith(
+        expect.objectContaining({ headers: { Authorization: "Bearer token" } }),
+        expect.any(Function)
+      )
+    } finally {
+      apply.mockRestore()
+      request.mockRestore()
+    }
+  })
+
+  it("does not revive a cancelled watcher or disturb its replacement during discovery", async () => {
+    const manager = getInformerManager() as unknown as TestManager
+    manager.cleanup()
+    const { promise: firstPath, resolve: resolveFirst } = Promise.withResolvers<string>()
+    const getPath = vi.spyOn(manager, "getWatchPath")
+      .mockReturnValueOnce(firstPath)
+      .mockResolvedValueOnce("/apis/example")
+    const list = vi.spyOn(manager, "fetchInitialList").mockResolvedValue(undefined)
+    const runWatch = vi.spyOn(manager, "runWatch").mockResolvedValue(undefined)
+    try {
+      const unsubscribeFirst = manager.subscribe("race", vi.fn())
+      unsubscribeFirst()
+      const callback = vi.fn()
+      const unsubscribeSecond = manager.subscribe("race", callback)
+      await Promise.resolve()
+      await Promise.resolve()
+      const replacement = manager.watchers.get("race")
+      resolveFirst("/apis/example")
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(manager.watchers.get("race")).toBe(replacement)
+      expect(replacement?.callbacks.has(callback)).toBe(true)
+      expect(list).toHaveBeenCalledTimes(1)
+      expect(runWatch).toHaveBeenCalledTimes(1)
+      unsubscribeFirst()
+      expect(manager.watchers.get("race")).toBe(replacement)
+      unsubscribeSecond()
+    } finally {
+      manager.cleanup()
+      getPath.mockRestore()
+      list.mockRestore()
+      runWatch.mockRestore()
+    }
+  })
+
+  it("ignores an initial list returned after its watcher was replaced", async () => {
+    const manager = getInformerManager() as unknown as TestManager
+    manager.cleanup()
+    const { promise: pendingList, resolve: resolveList } = Promise.withResolvers<unknown>()
+    const getPath = vi.spyOn(manager, "getWatchPath").mockResolvedValue("/apis/example")
+    const makeRequest = vi.spyOn(manager, "makeRequest")
+      .mockReturnValueOnce(pendingList)
+      .mockResolvedValueOnce({ items: [] })
+    const runWatch = vi.spyOn(manager, "runWatch").mockResolvedValue(undefined)
+    try {
+      const unsubscribeFirst = manager.subscribe("race", vi.fn())
+      await Promise.resolve()
+      unsubscribeFirst()
+      const callback = vi.fn()
+      const unsubscribeSecond = manager.subscribe("race", callback)
+      await Promise.resolve()
+      await Promise.resolve()
+      resolveList({ items: [{ metadata: { uid: "old", name: "old" } }] })
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(callback).not.toHaveBeenCalled()
+      expect(manager.watchers.get("race")?.resourceCache.size).toBe(0)
+      expect(runWatch).toHaveBeenCalledTimes(1)
+      unsubscribeSecond()
+    } finally {
+      manager.cleanup()
+      getPath.mockRestore()
+      makeRequest.mockRestore()
+      runWatch.mockRestore()
+    }
   })
 
   it("recognizes the Kubernetes client v2 timeout", () => {
