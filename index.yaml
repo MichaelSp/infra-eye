@@ -2,6 +2,16 @@ apiVersion: v1
 entries:
   infra-eye:
   - apiVersion: v2
+    appVersion: docker-v1.8.48
+    created: "2026-12-07T21:09:17.289172466Z"
+    description: A Helm chart for Kubernetes
+    digest: a9220fed0b6f5334307559d607f268e41138136c2be2d8eda91d979f243e6a50
+    name: infra-eye
+    type: application
+    urls:
+    - https://github.com/MichaelSp/infra-eye/releases/download/infra-eye-1.8.48/infra-eye-1.8.48.tgz
+    version: 1.8.48
+  - apiVersion: v2
     appVersion: docker-v1.8.47
     created: "2026-11-16T17:38:49.158639082Z"
     description: A Helm chart for Kubernetes
@@ -91,4 +101,4 @@ entries:
     urls:
     - https://MichaelSp.github.io/infra-eye/infra-eye-0.1.0.tgz
     version: 0.1.0
-generated: "2026-11-16T17:38:49.158672925Z"
+generated: "2026-12-07T21:09:17.289212636Z"
