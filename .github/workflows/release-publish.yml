@@ -72,9 +72,40 @@ jobs:
           git config user.name "$GITHUB_ACTOR"
           git config user.email "$GITHUB_ACTOR@users.noreply.github.com"
 
+      - name: Find existing Helm chart asset
+        if: steps.draft.outputs.tag != ''
+        id: chart_asset
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          RELEASE_VERSION: ${{ steps.draft.outputs.version }}
+        with:
+          script: |
+            const tag = `infra-eye-${process.env.RELEASE_VERSION}`;
+            let release;
+            try {
+              release = (await github.rest.repos.getReleaseByTag({ ...context.repo, tag })).data;
+            } catch (error) {
+              if (error.status === 404) return;
+              throw error;
+            }
+            const name = `${tag}.tgz`;
+            if (!release.assets.some(asset => asset.name === name)) {
+              throw new Error(`Existing chart release ${tag} is missing ${name}.`);
+            }
+            core.setOutput('tag', tag);
+            core.setOutput('asset', name);
+
+      - name: Reuse existing Helm chart asset
+        if: steps.chart_asset.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHART_TAG: ${{ steps.chart_asset.outputs.tag }}
+          CHART_ASSET: ${{ steps.chart_asset.outputs.asset }}
+        run: gh release download "$CHART_TAG" --pattern "$CHART_ASSET" --dir .cr-release-packages --clobber
+
       - name: Publish Helm chart and Pages index
         if: steps.draft.outputs.tag != ''
-        uses: helm/chart-releaser-action@cae68fefc6b5f367a0275617c9f83181ba54714f # v1.7.0
+        uses: helm/chart-releaser-action@92c6b97fa9f664492a2592e0d1d80bc6bf378957 # v1.9.0
         with:
           skip_packaging: true
           skip_existing: true
