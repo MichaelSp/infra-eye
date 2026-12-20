@@ -5,6 +5,10 @@
     "clientKind": "git",
     "useIgnoreFile": true
   },
+  "files": {
+    // Helm templates are not YAML until rendered.
+    "includes": ["**", "!chart/infra-eye/templates"]
+  },
   "formatter": {
     "enabled": true
   },
