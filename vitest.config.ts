@@ -4,7 +4,7 @@ import path from "node:path"
 import { defineConfig } from "vitest/config"
 
 export default defineConfig({
-  plugins: [tailwindcss(), svelte({ hot: !process.env.VITEST })],
+  plugins: [tailwindcss(), svelte({ compilerOptions: { hmr: !process.env.VITEST } })],
   resolve: {
     alias: {
       $lib: path.resolve("./src/lib"),
