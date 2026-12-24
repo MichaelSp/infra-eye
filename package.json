@@ -28,7 +28,7 @@
     "@tailwindcss/postcss": "4.3.3",
     "@tailwindcss/typography": "0.5.20",
     "@tailwindcss/vite": "4.3.3",
-    "@testing-library/jest-dom": "7.0.1",
+    "@testing-library/jest-dom": "8.0.0",
     "@testing-library/svelte": "5.4.2",
     "@testing-library/user-event": "14.6.15",
     "@vitest/coverage-v8": "5.1.2",
